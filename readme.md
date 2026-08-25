@@ -1,4 +1,4 @@
-# LSM-Lite
+# LSM
 
 ### A Persistent LSM-Tree Based Embedded Key-Value Storage Engine
 
