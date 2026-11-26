@@ -1,0 +1,32 @@
+# Build directories
+build/
+out/
+cmake-build-*/
+
+# Compiled binaries and object files
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+
+# IDE and editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Generated database files and benchmark outputs
+data/*
+!data/.gitkeep
+benchmark_data/
+benchmark_results.csv
+*.sst
+*.bloom
+*.log
+*.tmp
+MANIFEST

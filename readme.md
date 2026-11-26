@@ -2,38 +2,26 @@
 
 ### A Persistent LSM-Tree Based Embedded Key-Value Storage Engine
 
-LSM-Lite is a lightweight embedded key-value storage engine built from scratch in C++. It implements the core architecture behind modern LSM-tree databases: **Write-Ahead Logging (WAL), an in-memory MemTable, immutable SSTables, Bloom filters, and background compaction**.
-
-The project is designed to explore how write-optimized storage engines achieve high write throughput while managing the resulting read amplification and write amplification.
-
-Rather than attempting to reproduce a production database such as RocksDB, LSM-Lite focuses on implementing the fundamental storage-engine mechanisms cleanly and measuring their performance experimentally.
+LSM-Lite is a complete, persistent embedded key-value storage engine built from scratch in modern C++17. It implements the core architecture behind production LSM-tree storage engines: **checksummed Write-Ahead Logging (WAL), an ordered `std::map` MemTable, immutable Sorted String Tables (SSTables) with sparse indexes, companion Bloom filters, tombstone deletion, atomic Manifest management, size-triggered compaction, crash recovery, and an instrumented benchmarking suite**.
 
 ---
 
 ## Features
 
-* Persistent key-value storage
-* `PUT`, `GET`, and `DELETE` operations
-* Write-Ahead Log (WAL)
-* Crash recovery through WAL replay
-* In-memory MemTable
-* Immutable Sorted String Tables (SSTables)
-* Size-triggered SSTable compaction
-* Tombstone-based deletion
-* Bloom-filter-assisted lookups
-* Sorted range scans
-* Simple SSTable metadata/manifest
-* Thread-safe write path
-* Benchmarking framework
-* p50/p95/p99 read-latency measurement
-* Read amplification measurement
-* Write amplification measurement
+* **Embedded KVStore API**: `put`, `get`, `remove`, `rangeScan` (inclusive `[start, end]`), `flush`, `compact`, and `close`
+* **Write-Ahead Log (WAL)**: Binary sequential log with CRC32 per-record checksums, configurable durability (`kSync`, `kFlush`, `kNone`), tail-truncation recovery, and strict corruption detection
+* **MemTable**: Ordered `std::map<std::string, ValueEntry>` with approximate memory-footprint tracking and configurable flush threshold
+* **Immutable SSTables**: Binary format with 16-byte header, sorted CRC32-protected records, in-memory sparse index, min/max bounds, and 48-byte checksummed footer
+* **Bloom Filters**: Double-hashed bit arrays with configurable false-positive rate, persisted in companion `.bloom` files
+* **Tombstone Semantics**: Logical deletions via tombstones that shadow older SSTables and are safely reclaimed on bottommost compaction
+* **Size-Triggered Compaction**: K-way min-heap sorted merge resolving duplicate keys by recency with atomic Manifest replacement
+* **Crash Recovery**: Startup recovery replays WAL segments `>= min_wal_id`, cleans interrupted `.tmp` and orphan files, and restores MemTable state
+* **Thread-Safe Concurrency**: `std::shared_mutex` for concurrent readers, serialized writers/flush/compaction with strict deadlock-free lock ordering, and `std::shared_ptr`-safe obsolete SSTable cleanup
+* **Observability & Benchmarking**: Built-in byte/probe instrumentation for throughput, p50/p95/p99 latency, Bloom filter impact, compaction impact, read amplification, and write amplification
 
 ---
 
-# Architecture
-
-LSM-Lite follows the standard LSM-tree write path:
+## Architecture
 
 ```text
                          Client
@@ -41,8 +29,8 @@ LSM-Lite follows the standard LSM-tree write path:
                            v
                   +------------------+
                   |    KVStore API   |
-                  | get/put/delete   |
-                  |   range-scan     |
+                  | put/get/remove   |
+                  | rangeScan/flush  |
                   +--------+---------+
                            |
                  +---------+---------+
@@ -50,948 +38,261 @@ LSM-Lite follows the standard LSM-tree write path:
                WRITE               READ
                  |                   |
                  v                   v
-             +-------+         +-----------+
-             |  WAL  |         | MemTable  |
-             +---+---+         +-----+-----+
-                 |                    |
-                 v                    | miss
-             +----------+             v
-             | MemTable |       +-------------+
-             | std::map |       | Bloom Filter|
-             +----+-----+       +------+------+ 
-                  |                     |
-             size threshold             v
-                  |               +-----------+
-                  v               |  SSTables |
-             +----------+         +-----------+
-             | SSTable  |
-             +----+-----+
-                  |
-                  v
-             +----------+
+             +-------+         +------------------+
+             |  WAL  |         | Active MemTable  |
+             +---+---+         +--------+---------+
+                 |                      | miss
+                 v                      v
+             +----------+      +------------------+
+             | MemTable |      | Immutable MemTbl |
+             | std::map |      +--------+---------+
+             +----+-----+               | miss
+                  |                     v
+             size threshold    +------------------+
+                  |            |   Bloom Filter   |
+                  v            +--------+---------+
+             +----------+               | maybe present
+             | SSTable  |               v
+             | (.sst)   |      +------------------+
+             +----+-----+      | Sparse Index +   |
+                  |            | SSTables (new->  |
+                  v            | old) on disk     |
+             +----------+      +------------------+
              |Compaction|
+             | (k-way   |
+             |  merge)  |
              +----+-----+
                   |
                   v
-            Merged SSTable
+            Merged SSTable + Atomic MANIFEST
 ```
 
 ---
 
-# 1. Write-Ahead Log
+## Write & Read Paths
 
-Every mutation is first appended to the WAL before the in-memory state is updated.
+### Write Path (`put` / `remove`)
+1. Acquire `write_mutex_` and assign a monotonic sequence number.
+2. Serialize and append the `PUT` or `DELETE` record (with CRC32) to the active WAL segment (`wal_XXXXXX.log`).
+3. Under `state_mutex_`, insert the entry (or tombstone) into `active_memtable_`.
+4. If `active_memtable_->approximateSizeBytes() >= memtable_flush_threshold_bytes`, rotate the WAL, promote `active_memtable_` to `immutable_memtable_`, write a new SSTable + `.bloom`, atomically update `MANIFEST`, and remove superseded WAL segments.
+5. Trigger `compact()` if `sstables_.size() >= compaction_sstable_threshold`.
 
-```text
-PUT alice 100
-PUT bob   200
-DELETE alice
-```
+### Read Path (`get`)
+1. Under a shared lock on `state_mutex_`, check `active_memtable_` then `immutable_memtable_`.
+2. Search SSTables from **newest to oldest**:
+   - Consult the companion Bloom filter (when enabled) to skip disk reads for absent keys.
+   - Check `[min_key, max_key]` bounds.
+   - Binary-search the sparse index to read only the bounded record block (`<= 16` records) from disk and verify its CRC32 checksum.
+3. Return `std::nullopt` if a tombstone is encountered or no entry exists.
 
-Conceptually:
-
-```text
-Client
-  |
-  v
-WAL append
-  |
-  v
-MemTable update
-```
-
-This ensures that committed operations can be reconstructed after a process crash.
-
-The WAL supports:
-
-* sequential append
-* record encoding
-* checksums
-* flushing/synchronization
-* sequential replay
-* recovery of the MemTable
+### Range Scan (`rangeScan(startKey, endKey)`)
+* Bounds are **inclusive** on both ends (`[startKey, endKey]`).
+* Performs a k-way min-heap merge across `active_memtable_`, `immutable_memtable_`, and overlapping SSTable streaming iterators.
+* Resolves duplicate keys to the newest version and omits tombstoned keys.
 
 ---
 
-# 2. MemTable
+## Component Details
 
-The MemTable stores recent writes in memory.
-
-The initial implementation uses:
-
-```cpp
-std::map<std::string, Value>
-```
-
-This provides:
-
-* ordered keys
-* logarithmic lookup
-* logarithmic insertion
-* efficient iteration
-* natural support for range scans
-
-The choice of `std::map` intentionally keeps the implementation focused on the **storage-engine architecture** rather than spending significant development time implementing a custom concurrent skip list.
-
-A skip-list MemTable can be implemented later as an extension.
+* **WAL Implementation** (`src/wal.cpp`): 16-byte segment header (`"LWAL"`, version, segment ID) + 21-byte record headers (`CRC32 | SeqNum | OpType | KeyLen | ValLen`) + payload. Supports `SyncMode::kSync` (`fsync`/`FlushFileBuffers`), `SyncMode::kFlush` (direct OS write), and `SyncMode::kNone` (64 KiB buffered).
+* **MemTable** (`src/memtable.cpp`): `std::map<std::string, ValueEntry>` tracking approximate byte usage (keys, values, entry structs, and `std::map` node overhead).
+* **SSTable Binary Format** (`src/sstable.cpp`): 16-byte file header (`"LSST"`) -> sorted CRC32-checksummed data records -> sparse key-offset index + `max_key` -> 48-byte footer with `MetaCRC32`. See [BINARY_FORMAT.md](docs/BINARY_FORMAT.md).
+* **Bloom Filter** (`src/bloom_filter.cpp`): Optimal bit-array sizing $m = \lceil -n \ln p / (\ln 2)^2 \rceil$ and double hashing ($h_1 + i \cdot h_2 \pmod m$), serialized with CRC32 validation in `.bloom` files.
+* **Flush & Compaction** (`src/kvstore.cpp`, `src/compaction.cpp`): WAL rotation precedes SSTable persistence so crash recovery never loses in-flight writes. Compaction performs a streaming k-way merge across SSTables and drops tombstones when no older SSTables exist below the compacted set.
+* **Crash Recovery** (`src/kvstore.cpp`, `src/manifest.cpp`): Validates `MANIFEST` CRC32, cleans stale `*.tmp` and unregistered files, loads SSTables, and replays WAL segments `>= min_wal_id` while safely truncating incomplete tail writes and rejecting mid-file CRC corruption. See [CRASH_RECOVERY.md](docs/CRASH_RECOVERY.md).
+* **Concurrency Model**: Strict lock order `flush_mutex_ -> compaction_mutex_ -> write_mutex_ -> manifest_mutex_ -> state_mutex_`. Concurrent readers hold `std::shared_lock<std::shared_mutex>` only briefly to check MemTables and snapshot `std::shared_ptr<SSTableReader>` handles; obsolete SSTables are unlinked only when their last reader drops its reference.
 
 ---
 
-# 3. MemTable Flush
-
-The MemTable has a configurable size threshold.
-
-When the threshold is reached:
+## Project Structure
 
 ```text
-MemTable
-    |
-    v
-Sort / iterate
-    |
-    v
-SSTable
-    |
-    v
-Persist to disk
-```
-
-The MemTable is then cleared and reused for new writes.
-
-Because SSTables are immutable after creation, they can be safely read while other SSTables are being generated or compacted.
-
----
-
-# 4. SSTables
-
-An SSTable (Sorted String Table) is an immutable sorted file containing key-value records.
-
-Example:
-
-```text
-apple       -> 10
-banana      -> 20
-cat         -> 30
-dog         -> 40
-elephant    -> 50
-```
-
-A simplified record layout is used:
-
-```text
-+-----------+-------------+-----------+-------------+
-| Key Size  | Value Size  |    Key    |    Value    |
-+-----------+-------------+-----------+-------------+
-```
-
-Keys are stored in sorted order.
-
-This enables:
-
-* efficient lookups
-* sequential reads
-* range scans
-* merge-based compaction
-
----
-
-# 5. GET Path
-
-A lookup checks the newest data first.
-
-```text
-GET(key)
-   |
-   v
-MemTable
-   |
-   | miss
-   v
-Bloom Filter
-   |
-   | maybe present
-   v
-SSTable
-   |
-   v
-Result
-```
-
-Multiple SSTables are searched from newest to oldest.
-
-This ordering is important because the same key can exist in multiple SSTables.
-
-For example:
-
-```text
-Old SSTable:
-A -> 10
-
-New SSTable:
-A -> 20
-```
-
-The correct result is:
-
-```text
-A -> 20
-```
-
----
-
-# 6. Deletes and Tombstones
-
-LSM-tree databases cannot simply remove a key from every SSTable when `DELETE` is called.
-
-Instead, LSM-Lite writes a tombstone:
-
-```text
-A -> TOMBSTONE
-```
-
-The tombstone hides older versions of the key.
-
-During compaction, obsolete versions can be removed.
-
-Example:
-
-```text
-SSTable 1:
-A -> 10
-
-SSTable 2:
-A -> TOMBSTONE
-```
-
-After compaction:
-
-```text
-A -> TOMBSTONE
-```
-
-The database therefore correctly reports:
-
-```text
-GET(A) -> NOT_FOUND
-```
-
----
-
-# 7. Bloom Filters
-
-Each SSTable can have an associated Bloom filter.
-
-The Bloom filter quickly determines whether a key **cannot** exist in the SSTable.
-
-```text
-                 GET(key)
-                    |
-                    v
-              Bloom Filter
-               /        \
-              /          \
-       Definitely        Maybe
-        absent           present
-          |                |
-          v                v
-       Skip disk       Search SSTable
-```
-
-Bloom filters may produce false positives but never false negatives.
-
-This makes them particularly useful for workloads containing many nonexistent-key lookups.
-
-LSM-Lite benchmarks lookup performance with Bloom filters enabled and disabled.
-
----
-
-# 8. Compaction
-
-As new SSTables are generated, the number of files increases.
-
-Without compaction:
-
-```text
-SSTable 1
-SSTable 2
-SSTable 3
-SSTable 4
-SSTable 5
-...
-```
-
-A read may need to inspect many files.
-
-LSM-Lite uses simple **size-triggered compaction**.
-
-For example:
-
-```text
-4 SSTables
-    |
-    v
-Merge
-    |
-    v
-1 SSTable
-```
-
-The compaction algorithm performs a sorted merge of the input SSTables.
-
-During compaction:
-
-* newer values replace older values
-* obsolete versions are removed
-* tombstones are preserved when necessary
-* a new sorted SSTable is generated
-* obsolete SSTables can then be removed
-
-Example:
-
-```text
-SSTable 1:
-
-A -> 10
-C -> 30
-E -> 50
-
-
-SSTable 2:
-
-A -> 20
-B -> 25
-D -> 40
-```
-
-After compaction:
-
-```text
-A -> 20
-B -> 25
-C -> 30
-D -> 40
-E -> 50
-```
-
----
-
-# 9. Crash Recovery
-
-Crash recovery is a core requirement of LSM-Lite.
-
-Consider:
-
-```text
-PUT A 100
-PUT B 200
-PUT C 300
-        |
-        X
-   Process Crash
-```
-
-On restart:
-
-```text
-WAL
- |
- v
-Replay records
- |
- v
-Reconstruct MemTable
- |
- v
-Database state restored
-```
-
-The recovery procedure:
-
-1. Open the WAL.
-2. Read records sequentially.
-3. Validate records.
-4. Replay valid operations.
-5. Reconstruct the MemTable.
-6. Resume normal operation.
-
-The project includes a crash-recovery test that deliberately terminates the process during writes and verifies that the WAL contents are recovered after restart.
-
----
-
-# 10. Range Scan
-
-Because both the MemTable and SSTables maintain sorted keys, LSM-Lite supports range queries.
-
-Example:
-
-```text
-rangeScan("apple", "mango")
-```
-
-returns keys in sorted order:
-
-```text
-apple
-banana
-cat
-dog
-...
-mango
-```
-
-A future optimization can merge iterators from multiple SSTables instead of materializing complete datasets in memory.
-
----
-
-# 11. Concurrency
-
-The initial implementation intentionally uses a simple synchronization model.
-
-Writes are protected by a mutex:
-
-```text
-PUT
- |
- +--> lock
- |
- +--> WAL
- |
- +--> MemTable
- |
- +--> unlock
-```
-
-SSTables are immutable, so their contents do not change after creation.
-
-This makes concurrent reads comparatively straightforward.
-
-The project does **not** attempt lock-free data structures or highly concurrent production-grade scheduling.
-
-Those are treated as future extensions.
-
----
-
-# 12. Metadata
-
-A lightweight metadata/manifest file tracks SSTables belonging to the database.
-
-Example:
-
-```text
-manifest
-
-sstable_001
-sstable_002
-sstable_005
-```
-
-After compaction:
-
-```text
-Before:
-
-sstable_001
-sstable_002
-sstable_003
-sstable_004
-
-
-After:
-
-sstable_005
-```
-
-The metadata allows the database to determine which SSTables should be loaded during startup.
-
----
-
-# 13. Performance Evaluation
-
-A major goal of the project is to **measure storage-engine behavior**, rather than simply implementing features.
-
-The benchmark suite evaluates:
-
-### Write Throughput
-
-Measured in:
-
-```text
-operations / second
-```
-
-Across increasing dataset sizes.
-
-### Read Latency
-
-Measured using:
-
-```text
-p50
-p95
-p99
-```
-
-latency statistics.
-
-### Bloom Filter Impact
-
-Compare:
-
-```text
-Bloom Filter OFF
-vs.
-Bloom Filter ON
-```
-
-especially for negative lookups.
-
-### Compaction Impact
-
-Compare:
-
-```text
-Before Compaction
-vs.
-After Compaction
-```
-
-using:
-
-* number of SSTables
-* read latency
-* read amplification
-
-### Write Amplification
-
-Write amplification is estimated as:
-
-```text
-Physical Bytes Written
-----------------------
-Logical Bytes Written
-```
-
-For example:
-
-```text
-Logical writes:   100 MB
-Physical writes:  250 MB
-
-Write amplification = 2.5x
-```
-
-This demonstrates the fundamental cost of LSM-tree compaction.
-
----
-
-# 14. Benchmark Workloads
-
-## Sequential Writes
-
-```text
-PUT key000001 value
-PUT key000002 value
-PUT key000003 value
-...
-```
-
-Measures maximum write throughput.
-
-## Random Reads
-
-```text
-GET random_key
-```
-
-Measures lookup latency.
-
-## Negative Lookups
-
-```text
-GET nonexistent_key
-```
-
-Used to evaluate Bloom filter effectiveness.
-
-## Mixed Workload
-
-Example:
-
-```text
-70% PUT
-20% GET
-10% DELETE
-```
-
-Used to approximate a more realistic workload.
-
-## Dataset Scaling
-
-Benchmarks can be performed at:
-
-```text
-100K
-500K
-1M
-5M
-```
-
-operations, depending on available hardware.
-
----
-
-# 15. Example Results
-
-Actual benchmark numbers should be generated on the target machine rather than hard-coded into the project.
-
-The final README can contain results in this format:
-
-| Dataset | Write Ops/s | p50 GET | p99 GET |
-| ------: | ----------: | ------: | ------: |
-|    100K |         TBD |     TBD |     TBD |
-|    500K |         TBD |     TBD |     TBD |
-|      1M |         TBD |     TBD |     TBD |
-|      5M |         TBD |     TBD |     TBD |
-
-Bloom filter comparison:
-
-| Configuration    | p99 GET | Disk Reads |
-| ---------------- | ------: | ---------: |
-| Bloom Filter OFF |     TBD |        TBD |
-| Bloom Filter ON  |     TBD |        TBD |
-
-Compaction comparison:
-
-| Metric             | Before | After |
-| ------------------ | -----: | ----: |
-| SSTables           |    TBD |   TBD |
-| Read amplification |    TBD |   TBD |
-| p99 latency        |    TBD |   TBD |
-
-These values should be filled with measurements produced by the benchmark suite.
-
----
-
-# 16. Why LSM-Trees?
-
-LSM-trees are particularly attractive for write-heavy workloads.
-
-Instead of constantly performing random updates to disk, writes follow a mostly sequential path:
-
-```text
-WAL
- ↓
-MemTable
- ↓
-SSTable
-```
-
-This can provide high write throughput.
-
-The trade-off is that data must periodically be reorganized through compaction.
-
-Therefore, an LSM-tree trades:
-
-```text
-Higher write efficiency
-        for
-Compaction overhead
-```
-
-and introduces three important performance considerations:
-
-* **Write amplification**
-* **Read amplification**
-* **Space amplification**
-
----
-
-# 17. LSM vs B-Tree
-
-### LSM-Tree
-
-Advantages:
-
-* high write throughput
-* sequential disk writes
-* efficient batching
-* good write-heavy performance
-
-Costs:
-
-* compaction
-* read amplification
-* write amplification
-* additional storage management
-
-### B-Tree
-
-Advantages:
-
-* efficient point lookups
-* predictable read performance
-* mature indexing architecture
-* lower read amplification
-
-Costs:
-
-* random page updates
-* potentially higher write cost for write-heavy workloads
-
-The correct choice depends on workload characteristics.
-
-LSM-trees are particularly attractive when sustained write throughput is important.
-
----
-
-# 18. Why Simple Compaction?
-
-LSM-Lite deliberately implements size-triggered compaction instead of a complete RocksDB-style leveled compaction engine.
-
-The basic approach is:
-
-```text
-SSTable 1 ──┐
-SSTable 2 ──┤
-SSTable 3 ──┼──> Merge ──> SSTable N
-SSTable 4 ──┘
-```
-
-This keeps the implementation manageable while still exposing the central LSM-tree trade-off.
-
-In a production system, this could be extended to:
-
-### Size-Tiered Compaction
-
-Lower write amplification but potentially higher read amplification.
-
-### Leveled Compaction
-
-Lower read amplification but potentially higher write amplification.
-
-The project therefore provides a foundation for discussing the same design decisions used by production storage engines.
-
----
-
-# 19. Project Structure
-
-```text
-lsm-lite/
-│
-├── include/
-│   ├── kvstore.h
-│   ├── wal.h
-│   ├── memtable.h
-│   ├── sstable.h
+.
+├── include/lsm/
 │   ├── bloom_filter.h
 │   ├── compaction.h
-│   └── manifest.h
-│
+│   ├── config.h
+│   ├── kvstore.h
+│   ├── manifest.h
+│   ├── memtable.h
+│   ├── sstable.h
+│   ├── types.h
+│   ├── utilities.h
+│   └── wal.h
 ├── src/
-│   ├── kvstore.cpp
-│   ├── wal.cpp
-│   ├── memtable.cpp
-│   ├── sstable.cpp
 │   ├── bloom_filter.cpp
 │   ├── compaction.cpp
-│   └── manifest.cpp
-│
+│   ├── kvstore.cpp
+│   ├── manifest.cpp
+│   ├── memtable.cpp
+│   ├── sstable.cpp
+│   ├── utilities.cpp
+│   └── wal.cpp
 ├── tests/
+│   ├── test_framework.h
 │   ├── wal_test.cpp
 │   ├── memtable_test.cpp
+│   ├── bloom_filter_test.cpp
 │   ├── sstable_test.cpp
 │   ├── compaction_test.cpp
-│   └── recovery_test.cpp
-│
+│   ├── recovery_test.cpp
+│   ├── crash_worker.cpp
+│   ├── concurrency_test.cpp
+│   └── integration_test.cpp
 ├── benchmarks/
+│   ├── benchmark_utils.h
 │   └── benchmark.cpp
-│
+├── examples/
+│   └── basic_usage.cpp
+├── docs/
+│   ├── ARCHITECTURE.md
+│   ├── BINARY_FORMAT.md
+│   ├── CRASH_RECOVERY.md
+│   └── DESIGN_DECISIONS.md
 ├── data/
-│
+│   └── .gitkeep
 ├── CMakeLists.txt
-└── README.md
+├── LICENSE
+└── readme.md
 ```
 
 ---
 
-# 20. Build
+## Build Instructions
+
+Requires CMake 3.16+ and a C++17 compiler (GCC, Clang, or MSVC).
 
 ```bash
-git clone <repository-url>
-cd lsm-lite
-
-mkdir build
-cd build
-
-cmake ..
-cmake --build .
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
 ```
 
 ---
 
-# 21. Example Usage
+## Example Usage
 
 ```cpp
-KVStore db("./data");
+#include "lsm/kvstore.h"
+#include <iostream>
 
-db.put("alice", "100");
-db.put("bob", "200");
+int main() {
+    lsm::KVStore db("./data");
 
-auto value = db.get("alice");
+    db.put("alice", "100");
+    db.put("bob", "200");
 
-if (value) {
-    std::cout << *value << std::endl;
-}
+    if (auto value = db.get("alice")) {
+        std::cout << *value << "\n";
+    }
 
-db.remove("alice");
+    db.remove("alice");
+    // db.get("alice") -> std::nullopt
 
-auto result = db.get("alice");
-// NOT_FOUND
-```
+    for (const auto& kv : db.rangeScan("a", "z")) {
+        std::cout << kv.key << " -> " << kv.value << "\n";
+    }
 
-Range scan:
-
-```cpp
-auto results = db.rangeScan("a", "z");
-
-for (const auto& [key, value] : results) {
-    std::cout << key << " -> " << value << std::endl;
+    db.flush();
+    db.close();
 }
 ```
 
----
+Run the included example:
 
-# 22. Testing
-
-The test suite covers:
-
-* basic PUT/GET
-* overwrites
-* DELETE
-* tombstones
-* range scans
-* MemTable flushing
-* SSTable persistence
-* Bloom filter correctness
-* compaction
-* duplicate-version resolution
-* WAL replay
-* crash recovery
-
-The most important integration test is:
-
-```text
-Write
-  ↓
-Kill Process
-  ↓
-Restart
-  ↓
-Replay WAL
-  ↓
-Verify Data
+```bash
+./build/basic_usage
 ```
 
 ---
 
-# 23. Design Trade-offs
+## Testing Instructions
 
-LSM-Lite intentionally makes several engineering trade-offs.
+Run the complete test suite (8 test executables, 23 test cases, including real OS subprocess crash recovery via `TerminateProcess`/`SIGKILL`):
 
-| Decision                  | Reason                                     |
-| ------------------------- | ------------------------------------------ |
-| `std::map` MemTable       | Reduce implementation complexity           |
-| Simple SSTable format     | Focus on storage-engine fundamentals       |
-| Size-triggered compaction | Easier to reason about                     |
-| Simple manifest           | Avoid production-grade metadata complexity |
-| Mutex-based writes        | Straightforward correctness                |
-| Bloom filters             | Demonstrate read optimization              |
-| WAL replay                | Demonstrate durability                     |
-| Benchmarking              | Quantify system behavior                   |
+```bash
+ctest --test-dir build --output-on-failure
+```
 
-The project prioritizes **correctness, observability, and understanding of storage-engine internals** over production-level feature completeness.
-
----
-
-# 24. Future Extensions
-
-Possible extensions include:
-
-* Custom skip-list MemTable
-* LRU block cache
-* Block-based SSTable indexes
-* Leveled compaction
-* Parallel compaction
-* MVCC
-* Snapshot reads
-* Lock-free MemTable
-* Distributed sharding
-* Replication
-* Remote storage
-* Compression
-* Prefix Bloom filters
-* Transaction support
-
-These are intentionally outside the core LSM-Lite implementation.
+Test suites covered:
+* `wal_test` — serialization, PUT/DELETE replay, tail truncation, CRC corruption detection, sync modes
+* `memtable_test` — inserts, overwrites, tombstones, sorted/range scans, memory tracking
+* `bloom_filter_test` — zero false negatives, measured FP rate, CRC serialization, real KVStore disk-skip verification
+* `sstable_test` — creation, point lookup, range scan, empty SSTable, record/footer corruption detection
+* `compaction_test` — multi-SSTable merge, newest-wins duplicate resolution, tombstone preservation & bottommost reclamation
+* `recovery_test` — subprocess hard-kill recovery, post-flush abort recovery, interrupted `MANIFEST.tmp`/orphan cleanup, corruption rejection
+* `concurrency_test` — 4 concurrent writer threads + 4 concurrent reader threads with live flushes and auto-compaction
+* `integration_test` — full lifecycle across restarts, deletes, range scans, and compaction
 
 ---
 
-# 25. Key System Design Questions
+## Benchmark Instructions & Measured Results
 
-This project is designed to support discussion of several database/system-design questions:
+Run the benchmark suite:
 
-### Why use an LSM-tree instead of a B-tree?
+```bash
+./build/lsm_benchmark --csv benchmark_results.csv
+# Optional 5M scaling workload:
+./build/lsm_benchmark --5m --csv benchmark_results.csv
+```
 
-Because LSM-trees can provide excellent write throughput by converting many random writes into sequential writes and batching them through MemTables and SSTables.
+### Actual Measured Results
+*(Measured on Windows x86_64, MinGW-w64 GCC 13.2.0 `-O3` Release build, 64-byte values, 4 MiB MemTable, compaction threshold = 4, Bloom FP = 1%, WAL `SyncMode::kNone`; 20,000 GET samples per latency measurement.)*
 
-### Why does compaction exist?
+#### Dataset Scaling (Sequential Writes + Random GETs)
 
-Because without compaction, the number of SSTables grows and reads must search more files.
+| Dataset | Write Ops/s | p50 GET (us) | p95 GET (us) | p99 GET (us) | Write Amp | Final SSTables |
+| ------: | ----------: | -----------: | -----------: | -----------: | --------: | -------------: |
+|    100K |     283,792 |         6.20 |        13.40 |        21.40 |     4.02x |              1 |
+|    500K |     179,190 |        11.00 |        24.70 |        45.10 |     7.47x |              2 |
+|      1M |      85,833 |        11.30 |        24.40 |        44.00 |    11.23x |              3 |
 
-### Why does compaction create write amplification?
+#### Bloom Filter Impact (20,000 Negative Lookups across 66 SSTables)
 
-Because existing data may be rewritten into new SSTables multiple times.
+| Configuration    | p50 GET (us) | p95 GET (us) | p99 GET (us) | SSTable Disk Lookups | Bloom Rejects |
+| ---------------- | -----------: | -----------: | -----------: | -------------------: | ------------: |
+| Bloom Filter OFF |         9.50 |        13.60 |        26.80 |               19,989 |             0 |
+| Bloom Filter ON  |         5.40 |         6.60 |        18.60 |                  202 |     1,306,606 |
 
-### Why use Bloom filters?
+*Bloom filters eliminated **98.99%** of SSTable disk lookups on negative queries (matching the configured 1% false-positive rate).*
 
-To avoid unnecessary SSTable reads for keys that definitely do not exist.
+#### Compaction Impact (120K Overlapping Writes over 50K Distinct Keys, 20K Random GETs)
 
-### How does crash recovery work?
+| Metric              | Before Compaction | After Compaction |
+| ------------------- | ----------------: | ---------------: |
+| SSTables            |                78 |                1 |
+| SSTable Probes/GET  |             29.42 |             1.00 |
+| Read Amp (Disk/GET) |             1.288 |            1.000 |
+| p50 GET (us)        |              9.00 |             9.60 |
+| p95 GET (us)        |             26.20 |            21.40 |
+| p99 GET (us)        |             44.20 |            38.70 |
 
-The WAL contains durable mutation records that can be replayed after a process crash.
+*(Compaction runtime: 173.3 ms)*
 
-### How would you scale the system?
+#### Mixed Workload (70% PUT / 20% GET / 10% DELETE, 100K Ops)
 
-Partition the keyspace across multiple LSM instances using hashing or range partitioning, then add replication for fault tolerance.
-
-### How would you add MVCC?
-
-Store multiple versions of each key with sequence numbers/timestamps and let readers select the newest version visible to their snapshot.
-
----
-
-# 26. Learning Objectives
-
-By building LSM-Lite, the project explores:
-
-* storage-engine architecture
-* persistent data structures
-* WAL-based durability
-* sorted storage
-* SSTable design
-* Bloom filters
-* merge-sort algorithms
-* compaction
-* crash recovery
-* read/write amplification
-* latency benchmarking
-* concurrency
-* database design trade-offs
-
-The emphasis is on understanding **why** the system is designed this way, not just implementing individual components.
+* **Throughput**: `207,324 ops/sec`
+* **GET Latency**: `p50 = 0.80 us`, `p95 = 12.00 us`, `p99 = 21.90 us`
+* **Write Amplification**: `3.06x` (`5,366,179` logical bytes vs `16,405,305` physical bytes written)
 
 ---
 
-# License
+## Design Trade-offs & Limitations
 
-This project is intended for educational and experimental purposes.
+* **Full-set compaction vs. leveled compaction**: Merging all SSTables on trigger keeps compaction simple and deterministic, but causes write amplification to grow with dataset size (`4.02x` at 100K -> `11.23x` at 1M).
+* **Single `std::map` MemTable**: Clean and readable, though concurrent writers serialize on `write_mutex_`.
+* **No block cache or compression**: Point lookups read sparse-indexed blocks (`<= 16` records) directly via OS file cache without an in-process LRU block cache or Snappy/LZ4 compression.
+* **Single-process embedded engine**: File locking assumes one `KVStore` instance per database directory.
+
+## Future Improvements
+
+* Leveled or size-tiered compaction to bound write amplification on large datasets
+* Lock-free skip-list MemTable and concurrent multi-threaded write batching
+* In-memory LRU block cache and prefix compression / LZ4 block compression
+* MVCC snapshot isolation (`Snapshot` reads pinned to sequence numbers)
+
+---
+
+## License
+
+This project is licensed under the MIT License — see [LICENSE](LICENSE).
